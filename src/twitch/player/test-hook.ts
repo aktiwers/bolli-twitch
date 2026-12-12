@@ -11,6 +11,9 @@
 //   levels(ms)                                   Stable Volume's input and output level over ms (dB RMS and peak; Android)
 //   fakeBreak(on, types?)                        live playlists taken as having a commercial break (the swap runs);
 //                                                types: player types whose playlists are taken as having it too
+//                                                (or ways by key, such as the PlayStation app's site/ps4/v1)
+//   fakePreRoll(ways?)                           a start's playlist taken as having a pre-roll when asked as one of
+//                                                ways (player types, or ways by key: site/ps4/v1); none: as it is
 //   breakScreen(on, seconds?)                    the screen told every player type has a commercial break (seconds
 //                                                left of it), or not
 //   quick(on, lengths?)                          past broadcasts land quickly at starts and jumps (first bytes first), or
@@ -200,6 +203,9 @@ var api = {
     },
     fakeBreak: function (on: boolean, types?: string[]): void {
         session.forceBreak(on, types);
+    },
+    fakePreRoll: function (ways?: string[]): void {
+        session.forcePreRoll(ways);
     },
     breakScreen: function (on: boolean, seconds?: number): void {
         session.showBreak(on, seconds);

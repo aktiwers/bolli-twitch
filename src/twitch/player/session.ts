@@ -1,10 +1,11 @@
 // One playback at a time on the app's video: a live channel, a past broadcast or a clip. The session resolves the
 // stream: a token as one of the player types (popout first, or the one that last played without stitched segments in
-// this run of the app), the master through usher (v1, or v2 once v1 fails in a way the token does not explain), its
-// qualities, and, before any engine starts, the start quality's media playlist (stitched segments there: the next
-// player type). Around the engines it owns the policy: which engine plays (engineFor: hls.js for live streams and past
-// broadcasts wherever Media Source exists, the TV's own player for clips), stitched segments that show up later (the
-// next player type), one retry
+// this run of the app, a live stream also as Twitch's PlayStation app's way when that one did), the master through
+// usher (v1, or v2 once v1 fails in a way the token does not explain), its qualities, and, before any engine starts,
+// the start quality's media playlist (a pre-roll there: the PlayStation app's way, then the next player type; one in
+// every way: the one that ends first plays). Around the engines it owns the policy: which engine plays (engineFor:
+// hls.js for live streams and past broadcasts wherever Media Source exists, the TV's own player for clips), stitched
+// segments that show up later (the next player type), one retry
 // budget per failure episode (a network failure while the line is down uses none: the playback stands, asks nothing,
 // and goes on in place once the line answers, line.ts), the remembered quality, and what is the same for every engine (seek, pause, position,
 // buffer). A worker that cannot start sends past broadcasts to the TV's own player for the rest of the run, while a
@@ -26,11 +27,11 @@ import { load, save } from '../../core/store.js';
 import { releaseVideo } from '../../player/video.js';
 import { clip } from '../api/clip.js';
 import { GqlError, signedIn } from '../api/gql.js';
-import { masterUrl, PLAYER_TYPES, playbackUrl, StreamKind, Token, TokenRefusal, tokenRefuses, usherCode, UsherVersion, Way, WAYS, wayTokens } from '../api/playback.js';
+import { masterUrl, PLAYER_TYPES, PLAYSTATION, playbackUrl, StreamKind, Token, TokenRefusal, tokenRefuses, usherCode, UsherVersion, Way, WAYS, wayTokens } from '../api/playback.js';
 import { aheadOf, Delay, dry, Engine, EngineEvents, Failure, FailureKind, Fetched, playVideo, Quality, showVideo, Source } from './engine.js';
 import { byQuality, cutWindow, liveTarget, mediaSourcePlays, movedWindow, mutedRanges, newestStart, parseQualities, pastBroadcast, segmentStart, Span, windowAt } from './master.js';
 import { extraQualities, highHere, mergedMaster, switchesCodec, takesCodec, tallScreen } from './high.js';
-import { breakLeft, hasAds, markAdGaps } from './ads.js';
+import { breakEnd, breakLeft, hasAds, markAdGaps } from './ads.js';
 import { SegmentAhead, segmentAhead } from './segment.js';
 import { stabilize } from './stable-volume.js';
 import { awaitLine, onLineBack, probe } from './line.js';
@@ -222,6 +223,14 @@ interface Playback {
     /** Index in PLAYER_TYPES of the token asked; and of the one playing */
     type: number;
     playingType: number;
+    /** A live stream asked as this way instead of its player type through this device's platform (the PlayStation
+     * app's, after a pre-roll in the player type's), null: as the player type; and the way playing */
+    way: Way | null;
+    playingWay: Way | null;
+    /** This start asked the PlayStation app's way already */
+    triedWay: boolean;
+    /** This start's ways so far that had a pre-roll of their own, each ready to play (emptied once an engine starts) */
+    preRolls: PreRoll[];
     usher: UsherVersion;
     triedV2: boolean;
     triedGuest: boolean;
@@ -244,6 +253,8 @@ interface Playback {
     lowered: number | null;
     /** Every player type has the commercial break now (the screen was told) */
     inBreak: boolean;
+    /** When the playing stream's break began (its first playlist with it; 0: none now) */
+    breakSince: number;
     /** The signed-in viewer's list asked for Twitch's 1440p (null: not asked), and when (its addresses carry a token
      * that runs out) */
     highAsk: Promise<HighList | null> | null;
@@ -311,10 +322,22 @@ interface Playback {
     lookTimer: number;
 }
 
+/** A way the start was asked as that had a pre-roll of its own: when that ends (on Twitch's clock, 0: not told), its
+ * 1440p lowered for it (each way's start makes that anew), and the start on it */
+interface PreRoll {
+    end: number;
+    type: number;
+    way: Way | null;
+    lowered: { index: number; choice: number } | null;
+    play: () => void;
+}
+
 interface Ahead {
     at: number;
     type: number;
     usher: UsherVersion;
+    /** The way it was asked as instead of its player type (null none) */
+    way: Way | null;
     result: Promise<Resolved>;
     /** The signed-in viewer's list, asked beside it (null: not asked) */
     high: Promise<HighList | null> | null;
@@ -327,10 +350,11 @@ var makeEngine = function (name: EngineName, v: HTMLVideoElement): Engine {
 };
 var now: Playback | null = null;
 var ahead: { [key: string]: Ahead } = {};
-/** For the rest of the app's run: the player type that last played without stitched segments, the usher version that
- * worked when v1 did not, a Media Source worker that could not start, the engine the test hook forced ('' none) and
- * whether it asks stream tokens with the account */
+/** For the rest of the app's run: the player type that last played without stitched segments (and for a live stream
+ * the way it was asked as instead, null none), the usher version that worked when v1 did not, a Media Source worker
+ * that could not start, the engine the test hook forced ('' none) and whether it asks stream tokens with the account */
 var adFreeType = 0;
+var adFreeWay: Way | null = null;
 var usherForRun: UsherVersion | null = null;
 var workerBroken = false;
 var forced: EngineName | '' = '';
@@ -483,15 +507,23 @@ export function rememberQuality(q: Quality | null): void {
     save(QUALITY_KEY, q ? { height: q.height, fps: q.fps } : null);
 }
 
-/** Token, master and qualities of a live channel or past broadcast as PLAYER_TYPES[type] through usher */
-function resolveStream(target: Target, type: number, usher: UsherVersion, withAccount?: boolean, high?: boolean): Promise<Resolved> {
-    return playbackUrl(target.kind as StreamKind, target.id, PLAYER_TYPES[type], usher, withAccount, high).then(function (r) {
+/** Token, master and qualities of a live channel or past broadcast as PLAYER_TYPES[type] through usher, or as way */
+function resolveStream(target: Target, type: number, usher: UsherVersion, withAccount?: boolean, high?: boolean, way?: Way | null): Promise<Resolved> {
+    var kind = target.kind as StreamKind;
+    return (way ? playbackUrl(kind, target.id, way.type, way.usher, withAccount, high, way.platform) :
+        playbackUrl(kind, target.id, PLAYER_TYPES[type], usher, withAccount, high)).then(function (r) {
         return getText(r.url, 10000).then(function (text) {
             return { token: r.token, url: r.url, text: text, qualities: parseQualities(text, r.url) };
         }, function (e: HttpError) {
             throw { usherStatus: e.status, explained: tokenRefuses(r.token), code: usherCode(e.body || '') } as UsherError;
         });
     });
+}
+
+/** The way a start of kind through usher is asked as instead of its player type: a live stream's that last started
+ * without a pre-roll (v1 only), else none */
+function startWay(kind: string, usher: UsherVersion): Way | null {
+    return kind === 'live' && usher === 'v1' ? adFreeWay : null;
 }
 
 function sweepAhead(): void {
@@ -535,17 +567,18 @@ export function prefetch(target: Target): Promise<unknown> {
     var k = key(target);
     var usher = usherFor();
     var had = ahead[k];
-    if (had && had.type === adFreeType && had.usher === usher) {
+    var way = startWay(target.kind, usher);
+    if (had && had.type === adFreeType && had.usher === usher && had.way === way) {
         return had.result.then(noop, noop);
     }
-    var result = resolveStream(target, adFreeType, usher);
+    var result = resolveStream(target, adFreeType, usher, false, false, way);
     if (target.kind === 'vod' && engineFor('vod') === 'mse') {
         result = result.then(function (r) {
             return withLevel(r, target.startAt);
         });
     }
     var high = highWanted(target.kind, engineFor(target.kind), accountForced) ? askHigh(target, adFreeType, usher) : null;
-    var entry: Ahead = { at: Date.now(), type: adFreeType, usher: usher, result: result, high: high };
+    var entry: Ahead = { at: Date.now(), type: adFreeType, usher: usher, way: way, result: result, high: high };
     ahead[k] = entry;
     return entry.result.then(noop, function () {
         if (ahead[k] === entry) {
@@ -600,7 +633,7 @@ function takeAhead(p: Playback): Promise<Resolved> | null {
     var k = key(p.target);
     var had = ahead[k];
     delete ahead[k];
-    if (!had || had.type !== p.type || had.usher !== p.usher || p.withAccount) {
+    if (!had || had.type !== p.type || had.usher !== p.usher || had.way !== p.way || p.withAccount) {
         return null;
     }
     if (had.high && !p.highAsk) {
@@ -641,10 +674,12 @@ export function play(target: Target, events: SessionEvents, options?: PlayOption
         // Loads while the token and the master are asked
         loadHls().then(null, noop);
     }
+    var usher = usherFor();
     p = now = {
         target: { kind: target.kind, id: target.id, startAt: startAt },
         files: target.files && target.files.length ? target.files : null, events: events, options: opts,
-        engineName: name, engine: null, source: null, token: null, type: adFreeType, playingType: adFreeType, usher: usherFor(),
+        engineName: name, engine: null, source: null, token: null, type: adFreeType, playingType: adFreeType, usher: usher,
+        way: startWay(target.kind, usher), playingWay: null, triedWay: false, preRolls: [], breakSince: 0,
         triedV2: false, triedGuest: false, withAccount: accountForced && signedIn(), resolving: 0, run: 0, adsRun: -1, adBreaks: 0, swaps: 0, look: newLook(false), spareAt: 0, lowered: null, inBreak: false, highAsk: null, highAskAt: 0, highLowered: null, highLookAt: 0, highLook: newLook(true), highDown: false, highQuiet: false, restarting: null, opened: -1, skipTold: false, skippedAtStart: false, retries: 0, movingSince: 0, standing: false, lineFailure: null, toldLine: false, lookTimer: 0,
         startedAt: Date.now(), shown: false, at: startAt || 0, recording: false, window: null, cutting: false, wentOnAt: 0, paused: false, left: false, held: false,
         ahead: false, kept: false, keptTimer: 0, muted: [], inMuted: false, failed: '', adTimer: 0, retryTimer: 0
@@ -772,7 +807,7 @@ function startStream(p: Playback): void {
         p.highAsk = askHigh(p.target, p.type, p.usher);
         p.highAskAt = Date.now();
     }
-    (took || resolveStream(p.target, p.type, p.usher, p.withAccount)).then(function (r) {
+    (took || resolveStream(p.target, p.type, p.usher, p.withAccount, false, p.way)).then(function (r) {
         if (!high || stale(p, attempt)) {
             return r;
         }
@@ -806,7 +841,8 @@ function startStream(p: Playback): void {
             if (stale(p, attempt)) {
                 return undefined;
             }
-            var ads = live && hasAds(text);
+            var readAt = kept ? kept.at : Date.now();
+            var ads = live && (hasAds(text) || preRollFor.length > 0 && preRollFor.indexOf(typeName(p.way, p.type)) >= 0);
             var down = ads && first.high ? plainBest(list) : -1;
             if (down >= 0) {
                 // The signed-in viewer's 1440p has a commercial break: the start plays the guest's best quality, and
@@ -818,33 +854,44 @@ function startStream(p: Playback): void {
                 source.openAt = down;
                 return begin(list[down]);
             }
-            if (ads && p.type < PLAYER_TYPES.length - 1) {
+            var play = function (): void {
+                source.level = { url: first.url, text: text, at: readAt };
+                var at = (p.shown ? p.at : p.target.startAt) || 0;
+                if (kept && r.segment && r.segmentFor === at) {
+                    source.segment = r.segment;
+                } else if (!live && quickHere()) {
+                    // The segment the start lands in is asked now: hls.js asks for it only once it has read the
+                    // playlist (0.25-0.45 s later on the TV); one fetched ahead for another position (a seek
+                    // meanwhile) is let go
+                    source.segment = segmentAhead(first.url, text, at, true, first.bandwidth) || undefined;
+                }
+                // Stitched segments in the last way too: it plays (those left out) but is not remembered
+                startEngine(p, source, r.token, !ads);
+                if (p.skippedAtStart) {
+                    p.skippedAtStart = false;
+                    if (!ads) {
+                        skipped(p);
+                    }
+                }
+                // (after the start's segment is asked and the engine started: only the playing picture needs them)
+                if (!live) {
+                    p.muted = mutedRanges(text);
+                }
+            };
+            if (!ads) {
+                play();
+                return undefined;
+            }
+            var mine: PreRoll = { end: breakEnd(text), type: p.type, way: p.way, lowered: p.highLowered, play: play };
+            if (nextStart(p)) {
                 p.adBreaks++;
                 p.skippedAtStart = true;
-                nextType(p);
-                return;
+                p.preRolls.push(mine);
+                return undefined;
             }
-            source.level = { url: first.url, text: text, at: kept ? kept.at : Date.now() };
-            var at = (p.shown ? p.at : p.target.startAt) || 0;
-            if (kept && r.segment && r.segmentFor === at) {
-                source.segment = r.segment;
-            } else if (!live && quickHere()) {
-                // The segment the start lands in is asked now: hls.js asks for it only once it has read the playlist
-                // (0.25-0.45 s later on the TV); one fetched ahead for another position (a seek meanwhile) is let go
-                source.segment = segmentAhead(first.url, text, at, true, first.bandwidth) || undefined;
-            }
-            // Stitched segments in the last player type too: it plays (those left out) but is not remembered
-            startEngine(p, source, r.token, !ads);
-            if (p.skippedAtStart) {
-                p.skippedAtStart = false;
-                if (!ads) {
-                    skipped(p);
-                }
-            }
-            // (after the start's segment is asked and the engine started: only the playing picture needs them)
-            if (!live) {
-                p.muted = mutedRanges(text);
-            }
+            // Every way had a pre-roll of its own: the one that ends first plays (the first asked began its own a few
+            // seconds before the last)
+            playFirstToEnd(p, p.preRolls.concat([mine]));
             return undefined;
         }, function () {
             // The engine asks for it again and tells what is wrong
@@ -861,6 +908,22 @@ function startStream(p: Playback): void {
     });
 }
 
+/** Of a start's ways that each had a pre-roll of its own (in the order asked), the one whose pre-roll ends first plays:
+ * by the ends their playlists tell (a told one before one not told), else the first asked */
+function playFirstToEnd(p: Playback, list: PreRoll[]): void {
+    var best = list[0];
+    for (var i = 1; i < list.length; i++) {
+        if (list[i].end && (!best.end || list[i].end < best.end)) {
+            best = list[i];
+        }
+    }
+    p.preRolls = [];
+    p.type = best.type;
+    p.way = best.way;
+    p.highLowered = best.lowered;
+    best.play();
+}
+
 /** Asks the stream again as the next player type (remembered for the app's run once it starts without stitched
  * segments); false after the last one, and for a clip (one query, no player types) */
 function nextType(p: Playback): boolean {
@@ -868,6 +931,20 @@ function nextType(p: Playback): boolean {
         return false;
     }
     p.type++;
+    p.way = null;
+    startStream(p);
+    return true;
+}
+
+/** A pre-roll in the start's playlist: the stream asked again as the PlayStation app's way (once a start, through
+ * v1); when that way was the run's first and had it, as the player type itself; else as the next player type. False
+ * after the last (its pre-roll then plays, left out) */
+function nextStart(p: Playback): boolean {
+    if (p.triedWay || (!p.way && p.usher !== 'v1')) {
+        return nextType(p);
+    }
+    p.way = p.way ? null : PLAYSTATION;
+    p.triedWay = true;
     startStream(p);
     return true;
 }
@@ -924,6 +1001,14 @@ export function forceBreak(on: boolean, types?: string[]): void {
     typesInBreak = on && types ? types : [];
 }
 
+/** The test hook's: the ways whose start playlist is taken as having a pre-roll (player types, or a way's key as
+ * wayKey makes it, such as the PlayStation app's site/ps4/v1) */
+var preRollFor: string[] = [];
+
+export function forcePreRoll(ways?: string[]): void {
+    preRollFor = ways || [];
+}
+
 /** The test hook's: the screen told that every player type has a commercial break (true; seconds: what is left of
  * it, as the first of two ads), or that it ended */
 export function showBreak(on: boolean, seconds?: number): void {
@@ -951,6 +1036,7 @@ function swapper(p: Playback): (url: string, text: string) => Promise<string> | 
         }
         var q = list[at];
         if (!(breakForced || hasAds(text))) {
+            p.breakSince = 0;
             p.skipTold = false;
             if (p.lowered !== null && p.engine) {
                 p.engine.setQuality(p.lowered);
@@ -961,6 +1047,9 @@ function swapper(p: Playback): (url: string, text: string) => Promise<string> | 
             }
             return null;
         }
+        if (!p.breakSince) {
+            p.breakSince = Date.now();
+        }
         // (a 1440p's: through the signed-in ways; with none, the guest's best quality plays, quietly: highLower)
         var high = !!(q && q.high);
         var look = high ? p.highLook : p.look;
@@ -968,7 +1057,7 @@ function swapper(p: Playback): (url: string, text: string) => Promise<string> | 
         var spare = look.spare;
         var first = spare ? levelOf(spare.qualities, name) : Promise.resolve(null);
         return first.then(function (clean) {
-            return clean !== null && !inBreak(spare ? spare.way : null, clean) && linesUp(text, clean) ? clean : soon(sweep(p, look, name, at, text));
+            return clean !== null && !inBreak(spare ? spare.way : null, clean) && linesUp(datesByNumber(text), clean) ? clean : soon(sweep(p, look, name, at, text));
         }).then(function (clean) {
             if (p === now) {
                 if (clean !== null) {
@@ -999,6 +1088,12 @@ function skipped(p: Playback): void {
 var SWEEP_WAIT_MS = 1500;
 /** A look that found no way without the break is made again after this (the break's next ad may differ per way) */
 var SWEEP_MS = 30 * 1000;
+/** From this far into a break no way left behind, a look asks the first ways (a wave) anew instead of reading the kept
+ * ones, and comes this often. Measured by other players while Twitch put its ad into every way (2026-12): the ways
+ * kept from before stayed in the break, a new one came with an ad of its own, and one asked anew a minute or more into
+ * the break came without it (at 61, 62, 66 and 180 s), while the stream's own break went on */
+var RENEW_AFTER_MS = 60 * 1000;
+var RENEW_MS = 15 * 1000;
 /** Ways asked at a time in a look, in WAYS' order (as many as the TV's browser fetches from one host at once) */
 var WAVE = 6;
 
@@ -1006,9 +1101,14 @@ function wayKey(w: Way): string {
     return w.type + '/' + w.platform + '/' + w.usher;
 }
 
+/** What a stream is asked as: way's key, else the player type's name */
+function typeName(way: Way | null, type: number): string {
+    return way ? wayKey(way) : PLAYER_TYPES[type];
+}
+
 /** The way p plays as */
 function ownWay(p: Playback): Way {
-    return { type: PLAYER_TYPES[p.playingType], platform: p.usher === 'v2' ? 'web' : '', usher: p.usher };
+    return p.playingWay || { type: PLAYER_TYPES[p.playingType], platform: p.usher === 'v2' ? 'web' : '', usher: p.usher };
 }
 
 /** found, or null once SWEEP_WAIT_MS passed first */
@@ -1025,9 +1125,9 @@ function soon(found: Promise<string | null>): Promise<string | null> {
     });
 }
 
-/** Whether way's playlist text has the break (or the test hook says its type has) */
+/** Whether way's playlist text has the break (or the test hook says its type, or the way itself, has) */
 function inBreak(way: Way | null, text: string): boolean {
-    return hasAds(text) || !!way && typesInBreak.indexOf(way.type) >= 0;
+    return hasAds(text) || !!way && typesInBreak.length > 0 && (typesInBreak.indexOf(way.type) >= 0 || typesInBreak.indexOf(wayKey(way)) >= 0);
 }
 
 /** The index of the quality called name in list, or -1 */
@@ -1082,10 +1182,12 @@ interface Look {
     /** The look on its way (one at a time), and when the last found none */
     sweeping: Promise<string | null> | null;
     sweptAt: number;
+    /** When the last look that asked the first wave anew began */
+    renewedAt: number;
 }
 
 function newLook(high: boolean): Look {
-    return { high: high, spare: null, ways: {}, waysAt: 0, sweeping: null, sweptAt: 0 };
+    return { high: high, spare: null, ways: {}, waysAt: 0, sweeping: null, sweptAt: 0, renewedAt: 0 };
 }
 
 /** Every other way's playlist of the quality called name (at its index), in WAYS' order, until one has no break and
@@ -1093,12 +1195,15 @@ function newLook(high: boolean): Look {
  * without the break plays meanwhile (lower), or for a 1440p the guest's best quality until the break ends
  * (highLower); null: the playlist goes on as it is until hls.js asks for that one. The ways' tokens are asked in one
  * query and their qualities kept for SPARE_MS; one look at a time, and after one that found nothing none for
- * SWEEP_MS */
+ * SWEEP_MS. From RENEW_AFTER_MS into the break a look asks the first wave of ways anew, every RENEW_MS */
 function sweep(p: Playback, look: Look, name: string, at: number, text: string): Promise<string | null> {
     if (look.sweeping || !p.source) {
         return Promise.resolve(null);
     }
-    if (Date.now() - look.sweptAt < SWEEP_MS) {
+    // (a renewal on its own clock: a look that found a lower quality sets no sweptAt, and the next comes at once)
+    var t = Date.now();
+    var renew = p.breakSince > 0 && t - p.breakSince >= RENEW_AFTER_MS && t - look.renewedAt >= RENEW_MS;
+    if (!renew && Date.now() - look.sweptAt < SWEEP_MS) {
         if (look.high) {
             highLower(p, at, text);
         }
@@ -1107,11 +1212,19 @@ function sweep(p: Playback, look: Look, name: string, at: number, text: string):
     // (the playing way's own is the one with the break)
     var own = wayKey(ownWay(p));
     var ways = WAYS.filter(function (w) { return wayKey(w) !== own; });
-    var lists: (Quality[] | null)[] = [];
-    var fresh = Date.now() - look.waysAt < SPARE_MS;
-    if (!fresh) {
-        look.ways = {};
+    var fresh = false;
+    if (renew) {
+        look.renewedAt = Date.now();
+        ways = ways.slice(0, WAVE);
+        ways.forEach(function (w) { delete look.ways[wayKey(w)]; });
+    } else {
+        fresh = Date.now() - look.waysAt < SPARE_MS;
+        if (!fresh) {
+            look.ways = {};
+        }
     }
+    var lists: (Quality[] | null)[] = [];
+    var mine = datesByNumber(text);
     var tokens: Promise<(Token | null)[] | null> = fresh ? Promise.resolve(null) :
         wayTokens(p.target.id, ways, look.high || p.withAccount).then(null, function () { return []; });
     var listOf = function (tk: (Token | null)[] | null, i: number): Promise<Quality[] | null> {
@@ -1137,7 +1250,8 @@ function sweep(p: Playback, look: Look, name: string, at: number, text: string):
         return found;
     };
     look.sweeping = tokens.then(function (tk) {
-        if (tk) {
+        // (the kept ways' age stays theirs: a renewal asks only some)
+        if (tk && !renew) {
             look.waysAt = Date.now();
         }
         return inWaves(p, ways.length, function (i) {
@@ -1145,12 +1259,12 @@ function sweep(p: Playback, look: Look, name: string, at: number, text: string):
                 lists[i] = q;
                 return q ? levelOf(q, name) : null;
             }).then(function (other) {
-                return other !== null && !inBreak(ways[i], other) && linesUp(text, other) ? other : null;
+                return other !== null && !inBreak(ways[i], other) && linesUp(mine, other) ? other : null;
             });
         });
     }).then(function (hit) {
         if (!hit) {
-            return look.high ? null : lower(p, ways, lists, name, text);
+            return look.high ? null : lower(p, ways, lists, name, mine);
         }
         if (p === now) {
             look.spare = { way: ways[hit.i], qualities: lists[hit.i] as Quality[] };
@@ -1162,8 +1276,9 @@ function sweep(p: Playback, look: Look, name: string, at: number, text: string):
 
 /** No way has the quality called name without the break: of the ways without that quality, the best quality p's
  * stream also has (not above the viewer's choice) without the break plays until it ends, through that way (its
- * engine switches to it from the next segment; the viewer's choice comes back with the break's end). Always null */
-function lower(p: Playback, ways: Way[], lists: (Quality[] | null)[], name: string, text: string): Promise<null> {
+ * engine switches to it from the next segment; the viewer's choice comes back with the break's end); mine: the playing
+ * playlist's dates by number. Always null */
+function lower(p: Playback, ways: Way[], lists: (Quality[] | null)[], name: string, mine: Dates): Promise<null> {
     var have = p.source ? p.source.qualities : [];
     var floor = p.lowered !== null ? p.lowered : p.source ? p.source.quality : -1;
     var picks: { way: number; q: Quality; at: number }[] = [];
@@ -1183,7 +1298,7 @@ function lower(p: Playback, ways: Way[], lists: (Quality[] | null)[], name: stri
     picks.sort(function (a, b) { return a.at - b.at || a.way - b.way; });
     return inWaves(p, picks.length, function (k) {
         return getText(picks[k].q.url, 5000).then(function (other) {
-            return !inBreak(ways[picks[k].way], other) && linesUp(text, other) ? other : null;
+            return !inBreak(ways[picks[k].way], other) && linesUp(mine, other) ? other : null;
         });
     }).then(function (hit) {
         if (hit && p === now && p.engine) {
@@ -1199,10 +1314,11 @@ function lower(p: Playback, ways: Way[], lists: (Quality[] | null)[], name: stri
     });
 }
 
-/** Whether two live media playlists number their segments alike: no stream segment that both number has two dates
- * (a way whose numbers stood for other segments would have hls.js play the wrong ones); nothing to compare: alike */
-function linesUp(a: string, b: string): boolean {
-    var da = datesByNumber(a);
+/** Whether the playing live media playlist (its dates by number) and another (b) number their segments alike: no stream
+ * segment that both number has two dates (a way whose numbers stood for other segments would have hls.js play the
+ * wrong ones); nothing to compare: alike (numbers apart, as a session that opened with an ad of its own has from 0,
+ * hls.js follows by the dates: a jump of 9000 either way played on, seen 2026-12-12) */
+function linesUp(da: Dates, b: string): boolean {
     var db = datesByNumber(b);
     for (var n in da) {
         if (db[n] !== undefined && Math.abs(da[n] - db[n]) > 1000) {
@@ -1213,8 +1329,10 @@ function linesUp(a: string, b: string): boolean {
 }
 
 /** The date of each stream segment (titled live) that has one, by its sequence number */
-function datesByNumber(text: string): { [n: string]: number } {
-    var out: { [n: string]: number } = {};
+type Dates = { [n: string]: number };
+
+function datesByNumber(text: string): Dates {
+    var dates: Dates = {};
     var m = /#EXT-X-MEDIA-SEQUENCE:(\d+)/.exec(text);
     var n = m ? parseInt(m[1], 10) : 0;
     var date = 0;
@@ -1228,14 +1346,14 @@ function datesByNumber(text: string): { [n: string]: number } {
             live = /,live\s*$/.test(line);
         } else if (line && line.charAt(0) !== '#') {
             if (live && date) {
-                out[n] = date;
+                dates[n] = date;
             }
             n++;
             date = 0;
             live = false;
         }
     }
-    return out;
+    return dates;
 }
 
 /** The signed-in viewer's list is waited for this long after the guest's is in (both are asked at once; a start
@@ -1554,9 +1672,9 @@ function outsideWindow(p: Playback, at: number): boolean {
     return (p.cutting && !p.failed) || (!!w && (at < w.from || (w.to < w.end && at > w.to - REWINDOW_S)));
 }
 
-/** Starts p's engine on source. token: a new one for it, which was asked as p's player type; adFree: that start was
- * seen without stitched segments (only then is its player type remembered for the run). A past broadcast or clip
- * that showed a picture starts where the viewer was. */
+/** Starts p's engine on source. token: a new one for it, which was asked as p's player type (or way); adFree: that
+ * start was seen without stitched segments (only then is its player type, and a live stream's way, remembered for the
+ * run). A past broadcast or clip that showed a picture starts where the viewer was. */
 function startEngine(p: Playback, source: Source, token: Token | null, adFree?: boolean): void {
     var v = videoElement();
     var engine = engineOf(p.engineName);
@@ -1566,7 +1684,12 @@ function startEngine(p: Playback, source: Source, token: Token | null, adFree?: 
     if (!engine.keepsPipeline) {
         releasePipeline(v, true);
     }
-    var typeChanged = !!p.source && p.target.kind !== 'clip' && p.playingType !== p.type;
+    var typeChanged = !!p.source && p.target.kind !== 'clip' && (p.playingType !== p.type || p.playingWay !== p.way);
+    p.preRolls = [];
+    if (typeChanged) {
+        // (another way's break is its own: its minute counts from its first playlist with it)
+        p.breakSince = 0;
+    }
     p.engine = engine;
     p.source = source;
     source.startAt = p.shown && p.target.kind !== 'live' ? p.at : p.target.startAt;
@@ -1579,8 +1702,12 @@ function startEngine(p: Playback, source: Source, token: Token | null, adFree?: 
     if (token) {
         p.token = token;
         p.playingType = p.type;
+        p.playingWay = p.way;
         if (adFree) {
             adFreeType = p.type;
+            if (p.target.kind === 'live') {
+                adFreeWay = p.way;
+            }
         }
         if (token.usher === 'v2' && p.triedV2) {
             usherForRun = 'v2';
@@ -1618,7 +1745,7 @@ function startEngine(p: Playback, source: Source, token: Token | null, adFree?: 
     }
     engine.start(source, engineEvents(p, run), p.paused || p.held);
     if (typeChanged && p.events.playerTypeChanged) {
-        p.events.playerTypeChanged(PLAYER_TYPES[p.type]);
+        p.events.playerTypeChanged(typeName(p.way, p.type));
     }
 }
 
@@ -1876,12 +2003,27 @@ function accountMay(p: Playback): boolean {
  * told */
 function failed(p: Playback, o: Outcome): void {
     var f = o.failure;
+    if (o.resolve && p.way && p.way !== p.playingWay && f.kind !== 'network' && f.kind !== 'auth') {
+        // Twitch refused the PlayStation app's way (anything but the line or the account's token: the player type may
+        // still play): the run forgets it; the next player type when it was asked for its type's pre-roll, else (the
+        // run's first way) the type itself, which also plays the last type's pre-roll
+        adFreeWay = null;
+        var afterPreRoll = p.triedWay;
+        p.way = null;
+        p.triedWay = true;
+        if (!(afterPreRoll && nextType(p))) {
+            startStream(p);
+        }
+        return;
+    }
     if (o.next === 'type' && nextType(p)) {
         return;
     }
     if (o.next === 'v2') {
         p.triedV2 = true;
         p.usher = 'v2';
+        // (the PlayStation app's way is asked through v1 only)
+        p.way = null;
         startStream(p);
         return;
     }
@@ -1895,9 +2037,10 @@ function failed(p: Playback, o: Outcome): void {
         startStream(p);
         return;
     }
-    if (o.resolve && p.shown && p.engine && p.playingType !== p.type) {
+    if (o.resolve && p.shown && p.engine && (p.playingType !== p.type || p.playingWay !== p.way)) {
         // Moving on cannot be done: what plays goes on (the Media Source engine leaves the stitched segments out)
         p.type = p.playingType;
+        p.way = p.playingWay;
         return;
     }
     if (f.kind === 'worker' && p.engineName === 'mse') {
@@ -1930,6 +2073,11 @@ function failed(p: Playback, o: Outcome): void {
                 standForLine(p, f);
             }
         });
+        return;
+    }
+    if (o.resolve && p.preRolls.length) {
+        // The start's ways asked before had a pre-roll of their own: one of them plays rather than nothing
+        playFirstToEnd(p, p.preRolls);
         return;
     }
     // (a pre-roll left behind by this start is not a later one's)
@@ -2278,7 +2426,7 @@ export function playbackState(): PlaybackState | null {
         kind: p.target.kind,
         id: p.target.id,
         engine: p.engineName,
-        playerType: stream ? PLAYER_TYPES[p.playingType] : '',
+        playerType: stream ? typeName(p.playingWay, p.playingType) : '',
         usher: stream && p.token ? p.token.usher : '',
         qualities: list.map(function (x) { return x.name; }),
         picked: p.source ? p.source.quality : -1,

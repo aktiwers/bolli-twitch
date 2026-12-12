@@ -2,6 +2,8 @@
 // then embed, frontpage and mobile_web (Twitch's own types, site on the website and pulsar in its TV app, carry
 // segments Twitch stitches in). The stream list is asked through usher v1 as Twitch's TV app asks it, or through v2
 // with the website's parameters; the caller picks the version, and the token remembers the one it was made for.
+// A live stream may also be asked as Twitch's PlayStation app asks it (PLAYSTATION): since 2026-12 Twitch puts its ad
+// into every web player type for some viewers, also when a stream opens, and that way came without it.
 // Tokens, signatures and stream addresses are never logged or shown.
 
 import { gql, platform, randomId } from './gql.js';
@@ -68,13 +70,14 @@ function refusal(kind: 'offline' | 'forbidden'): TokenRefusal {
     return { kind: kind, detail: 'token: ' + kind };
 }
 
-/** A token for a live channel or a past broadcast (also a highlight or upload) as playerType, for usher version.
- * Asked as a guest unless withAccount: with a signed-in viewer's token Twitch stitched its segments into these player
- * types too (seen on the TV), with a guest's it did not; the account is for what a guest may not watch */
-export function playbackToken(kind: StreamKind, id: string, playerType: string, version: UsherVersion, withAccount?: boolean): Promise<Token> {
+/** A token for a live channel or a past broadcast (also a highlight or upload) as playerType, for usher version
+ * (v1 as platformName, this device's unless given). Asked as a guest unless withAccount: with a signed-in viewer's
+ * token Twitch stitched its segments into these player types too (seen on the TV), with a guest's it did not; the
+ * account is for what a guest may not watch */
+export function playbackToken(kind: StreamKind, id: string, playerType: string, version: UsherVersion, withAccount?: boolean, platformName?: string): Promise<Token> {
     var vars: { [name: string]: string } = { id: id, playerType: playerType };
     if (version === 'v1') {
-        vars.platform = platform();
+        vars.platform = platformName || platform();
     }
     return gql<{ [field: string]: TokenReply | null }>(tokenQuery(kind, version), vars, !withAccount).then(function (data) {
         var reply = data[KINDS[kind].field];
@@ -161,9 +164,15 @@ export interface Way {
 /** Player types beyond PLAYER_TYPES: Twitch's other players (site and pulsar last: they carry its breaks) */
 var MORE_TYPES = ['autoplay', 'picture-by-picture', 'thunderdome', 'channel_home_live', 'dashboard', 'site', 'pulsar'];
 
-/** Every way a commercial break may be left behind by: each player type as each platform through v1, and through
- * v2 as the website asks; the session's own ways first */
-export var WAYS: Way[] = [];
+/** The stream as Twitch's PlayStation app asks it. Measured by other players while Twitch put its ad into every web
+ * way (2026-12): without the ad a stream opens with, at full quality, on 41 channels of 41; mid-stream breaks it
+ * carries. With the TV app's client id its playlists line up with the other ways' (the same numbers, dates and
+ * segments: seen 2026-12-12) */
+export var PLAYSTATION: Way = { type: 'site', platform: 'ps4', usher: 'v1' };
+
+/** Every way a commercial break may be left behind by: the PlayStation app's, then each player type as each
+ * platform through v1, and through v2 as the website asks; the session's own ways first */
+export var WAYS: Way[] = [PLAYSTATION];
 PLAYER_TYPES.concat(MORE_TYPES).forEach(function (type) {
     ['', 'web', 'android', 'ios'].forEach(function (p) {
         WAYS.push({ type: type, platform: p, usher: 'v1' });
@@ -201,9 +210,10 @@ function someTokens(login: string, ways: Way[], withAccount?: boolean): Promise<
         });
 }
 
-/** A token as playerType for usher version, and the master playlist's address it opens (high: masterUrl's) */
-export function playbackUrl(kind: StreamKind, id: string, playerType: string, version: UsherVersion, withAccount?: boolean, high?: boolean): Promise<{ url: string; token: Token }> {
-    return playbackToken(kind, id, playerType, version, withAccount).then(function (t) {
+/** A token as playerType for usher version (v1 as platformName, this device's unless given), and the master
+ * playlist's address it opens (high: masterUrl's) */
+export function playbackUrl(kind: StreamKind, id: string, playerType: string, version: UsherVersion, withAccount?: boolean, high?: boolean, platformName?: string): Promise<{ url: string; token: Token }> {
+    return playbackToken(kind, id, playerType, version, withAccount, platformName).then(function (t) {
         return { url: masterUrl(kind, id, t, high), token: t };
     });
 }

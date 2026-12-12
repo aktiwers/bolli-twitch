@@ -54,10 +54,26 @@ export function markAdGaps(text: string): { text: string; ads: boolean } {
 }
 
 /** Seconds of the commercial break in a live media playlist still to come after its newest segment, and which ad of
- * how many plays there; null: no break told. Twitch tells each ad in a stitched date range: its start, its length,
- * its place in the break and the break's ads and length; the newest one tells the rest (the ads after it as long as
- * the break's length shares out per ad) */
+ * how many plays there; null: no break told */
 export function breakLeft(text: string): { seconds: number; ad: number; ads: number } | null {
+    var b = toldBreak(text);
+    var edge = b ? newestEnd(text) : 0;
+    if (!b || !(edge > 0)) {
+        return null;
+    }
+    return { seconds: Math.max(0, (b.end - edge) / 1000), ad: b.ad, ads: b.ads };
+}
+
+/** When the commercial break a live media playlist tells ends, on Twitch's clock (ms; 0: none told) */
+export function breakEnd(text: string): number {
+    var b = toldBreak(text);
+    return b ? b.end : 0;
+}
+
+/** The break a live media playlist tells: when it ends (ms), and which ad of how many its newest segments are. Twitch
+ * tells each ad in a stitched date range: its start, its length, its place in the break and the break's ads and
+ * length; the newest one tells the rest (the ads after it as long as the break's length shares out per ad) */
+function toldBreak(text: string): { end: number; ad: number; ads: number } | null {
     var last: string | null = null;
     var lastStart = 0;
     for (var at = text.indexOf('CLASS="twitch-stitched-ad"'); at >= 0; at = text.indexOf('CLASS="twitch-stitched-ad"', at + 1)) {
@@ -70,16 +86,14 @@ export function breakLeft(text: string): { seconds: number; ad: number; ads: num
             lastStart = start;
         }
     }
-    var edge = newestEnd(text);
-    if (!last || !(edge > 0)) {
+    if (!last) {
         return null;
     }
     var duration = parseFloat(field(last, 'DURATION')) || 0;
     var ads = parseInt(field(last, 'X-TV-TWITCH-AD-POD-LENGTH'), 10) || 1;
     var ad = (parseInt(field(last, 'X-TV-TWITCH-AD-POD-POSITION'), 10) || 0) + 1;
     var filled = parseFloat(field(last, 'X-TV-TWITCH-AD-POD-FILLED-DURATION')) || duration * ads;
-    var end = lastStart + (duration + (ads - ad) * filled / ads) * 1000;
-    return { seconds: Math.max(0, (end - edge) / 1000), ad: ad, ads: ads };
+    return { end: lastStart + (duration + (ads - ad) * filled / ads) * 1000, ad: ad, ads: ads };
 }
 
 /** An attribute's value in a tag line (quoted or not; '' when missing) */
